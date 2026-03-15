@@ -69,9 +69,10 @@ class StreamController(QObject):
     def state(self) -> StreamState:
         return self._sm.state
 
-    def start_stream(self, item: MediaItem) -> bool:
+    def start_stream(self, item: MediaItem, start_position: float = 0.0) -> bool:
         """
         Start streaming a media item to RTMP.
+        start_position: seek to this position (seconds) before streaming.
         Returns False if already streaming (call stop_stream first).
         """
         if self._runner.is_running():
@@ -85,7 +86,7 @@ class StreamController(QObject):
             return False
 
         rtmp_target = f"{url.rstrip('/')}/{key}" if key else url
-        cmd = self._build_ffmpeg_cmd(item, rtmp_target)
+        cmd = self._build_ffmpeg_cmd(item, rtmp_target, start_position)
         if not cmd:
             return False
 
@@ -99,7 +100,8 @@ class StreamController(QObject):
             self.stream_error.emit("Failed to launch FFmpeg")
             return False
 
-        logger.info("StreamController: started stream for '%s'", item.display_name)
+        pos_info = f" (from {start_position:.1f}s)" if start_position > 0.5 else ""
+        logger.info("StreamController: started stream for '%s'%s", item.display_name, pos_info)
         return True
 
     def stop_stream(self) -> None:
@@ -119,7 +121,7 @@ class StreamController(QObject):
     # FFmpeg command construction
     # ------------------------------------------------------------------
 
-    def _build_ffmpeg_cmd(self, item: MediaItem, rtmp_target: str) -> list[str]:
+    def _build_ffmpeg_cmd(self, item: MediaItem, rtmp_target: str, start_position: float = 0.0) -> list[str]:
         params = self._settings.encoding_params()
         w = params["width"]
         h = params["height"]
@@ -132,11 +134,14 @@ class StreamController(QObject):
         path = str(item.path)
 
         if item.is_audio_only:
-            return self._build_audio_only_cmd(path, rtmp_target, w, h, fps, vb, ab, ac, preset)
+            return self._build_audio_only_cmd(path, rtmp_target, w, h, fps, vb, ab, ac, preset, start_position)
 
-        # Standard video file
+        # -ss before -i: fast input seek (keyframe-accurate, ~0.5s drift max)
+        seek_args = ["-ss", f"{start_position:.3f}"] if start_position > 0.5 else []
+
         cmd = [
             "ffmpeg",
+            *seek_args,
             "-re",                          # Read at native frame rate
             "-i", path,
             # Video
@@ -162,11 +167,14 @@ class StreamController(QObject):
 
     def _build_audio_only_cmd(
         self, audio_path: str, rtmp_target: str,
-        w: int, h: int, fps: int, vb: str, ab: str, ac: str, preset: str
+        w: int, h: int, fps: int, vb: str, ab: str, ac: str, preset: str,
+        start_position: float = 0.0,
     ) -> list[str]:
         """Build FFmpeg command for audio-only input, adding a background video."""
         bg_image = self._settings.get("audio_background_image", "")
         assets_dir = Path(__file__).parent.parent.parent / "assets"
+
+        seek_args = ["-ss", f"{start_position:.3f}"] if start_position > 0.5 else []
 
         if bg_image and Path(bg_image).exists():
             # Use user-configured background image
@@ -175,6 +183,7 @@ class StreamController(QObject):
                 "-re",
                 "-loop", "1",
                 "-i", bg_image,
+                *seek_args,
                 "-i", audio_path,
                 "-vf", f"scale={w}:{h}",
                 "-r", str(fps),
@@ -199,6 +208,7 @@ class StreamController(QObject):
                 "-re",
                 "-f", "lavfi",
                 "-i", f"color=c=black:s={w}x{h}:r={fps}",
+                *seek_args,
                 "-i", audio_path,
                 "-c:v", "libx264",
                 "-preset", preset,

@@ -50,6 +50,8 @@ class PlaybackController(QObject):
     duration_changed = Signal(float)
     playback_paused = Signal()
     playback_resumed = Signal()
+    # Internal signal: lets mpv thread safely stop the Qt timer on the main thread
+    _request_timer_stop = Signal()
 
     def __init__(self, parent: QObject | None = None) -> None:
         super().__init__(parent)
@@ -62,6 +64,8 @@ class PlaybackController(QObject):
         self._position_timer = QTimer(self)
         self._position_timer.setInterval(500)  # 500ms
         self._position_timer.timeout.connect(self._poll_position)
+        # Cross-thread timer stop: mpv thread → Qt main thread
+        self._request_timer_stop.connect(self._position_timer.stop)
 
     # ------------------------------------------------------------------
     # Setup
@@ -220,7 +224,34 @@ class PlaybackController(QObject):
         try:
             self._player = _mpv.MPV(**opts)
             self._player.observe_property("duration", self._on_duration)
-            self._player.register_event_callback(self._on_mpv_event)
+
+            # Use string-based event callbacks — more reliable than numeric IDs
+            # across mpv versions (libmpv: START_FILE=6, END_FILE=7)
+            @self._player.event_callback("start-file")
+            def _on_start(event):
+                logger.debug("PlaybackController: start-file event")
+                self.media_started.emit(self._current_media_id)
+
+            @self._player.event_callback("end-file")
+            def _on_end(event):
+                # Reason codes: 0=eof, 1=stop, 2=quit, 3=error, 4=redirect
+                try:
+                    ev = event.get("event", {}) if isinstance(event, dict) else {}
+                    reason = ev.get("reason", 0) if isinstance(ev, dict) else getattr(ev, "reason", 0)
+                except Exception:
+                    reason = 0
+
+                if reason == 0:   # EOF — natural end
+                    logger.info("PlaybackController: media ended naturally")
+                    self._request_timer_stop.emit()   # thread-safe stop
+                    self.media_finished.emit(self._current_media_id)
+                elif reason == 3:  # Error
+                    err_code = ev.get("error", "") if isinstance(ev, dict) else ""
+                    logger.error("PlaybackController: media error (code %s)", err_code)
+                    self._request_timer_stop.emit()
+                    self.media_error.emit(self._current_media_id, f"playback error (code {err_code})")
+                # reason 1=stop, 2=quit, 4=redirect: user-initiated or internal — ignore
+
         except Exception as exc:
             logger.error("PlaybackController: failed to create mpv instance: %s", exc)
             self._player = None
@@ -228,25 +259,6 @@ class PlaybackController(QObject):
     def _on_duration(self, name: str, value) -> None:
         if value is not None:
             self.duration_changed.emit(float(value))
-
-    def _on_mpv_event(self, event: dict) -> None:
-        """Called from mpv's event thread — emit Qt signals only."""
-        eid = event.get("event_id")
-        # mpv event IDs: 7=start-file, 8=end-file, 9=file-loaded
-        if eid == 7:    # MPV_EVENT_START_FILE
-            self.media_started.emit(self._current_media_id)
-        elif eid == 8:  # MPV_EVENT_END_FILE
-            reason = event.get("event", {}).get("reason", 0)
-            if reason == 0:  # EOF = natural end
-                logger.info("PlaybackController: media ended naturally")
-                self._position_timer.stop()
-                self.media_finished.emit(self._current_media_id)
-            elif reason == 2:  # error
-                err = event.get("event", {}).get("error", "unknown error")
-                logger.error("PlaybackController: media error: %s", err)
-                self._position_timer.stop()
-                self.media_error.emit(self._current_media_id, str(err))
-            # reason == 4 = stopped by user, we ignore (stop() was called explicitly)
 
     def _mpv_log(self, level: str, component: str, message: str) -> None:
         lvl = logging.WARNING if level in ("warn", "error", "fatal") else logging.DEBUG

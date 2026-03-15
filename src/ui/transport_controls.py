@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 
 from PySide6.QtCore import Qt, Signal
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
@@ -21,6 +22,24 @@ from src.core.state_machine import PlaybackState
 from src.utils.helpers import format_seconds
 
 logger = logging.getLogger(__name__)
+
+
+class _SeekSlider(QSlider):
+    """
+    Seek slider that jumps directly to the clicked position.
+
+    Default QSlider moves by page steps on trough click.
+    This override calculates the ratio from click X and sets value directly,
+    which is the expected behavior for a media seek bar.
+    """
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton and self.isEnabled():
+            ratio = event.position().x() / max(self.width(), 1)
+            ratio = max(0.0, min(1.0, ratio))
+            self.setValue(int(ratio * self.maximum()))
+        super().mousePressEvent(event)
+
 
 _BTN_STYLE = """
 QPushButton {
@@ -82,7 +101,7 @@ class TransportControlsWidget(QWidget):
         self._lbl_pos.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self._lbl_pos.setStyleSheet("color: #AAAAAA; font-size: 11px;")
 
-        self._seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self._seek_slider = _SeekSlider(Qt.Orientation.Horizontal)
         self._seek_slider.setRange(0, 1000)
         self._seek_slider.setValue(0)
         self._seek_slider.setEnabled(False)

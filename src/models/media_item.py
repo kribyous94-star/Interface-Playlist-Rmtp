@@ -46,7 +46,9 @@ class MediaItem:
 
     @property
     def display_name(self) -> str:
-        return self.metadata.get("title", self.name)
+        # Only use metadata title if it's non-empty (many files have empty title tags)
+        title = self.metadata.get("title", "").strip()
+        return title if title else self.name
 
     @property
     def duration_str(self) -> str:

@@ -122,7 +122,8 @@ class AppController(QObject):
     def stop(self) -> None:
         if self._playback_sm.state in (PlaybackState.PLAYING, PlaybackState.PAUSED, PlaybackState.LOADING):
             self.playback.stop()
-            self._playback_sm.transition(PlaybackState.STOPPED)
+            if not self._playback_sm.transition(PlaybackState.STOPPED):
+                self._playback_sm.force(PlaybackState.STOPPED)
             logger.info("AppController: stopped")
 
     @Slot()
@@ -130,30 +131,31 @@ class AppController(QObject):
         """Skip to next playlist item."""
         state = self._playback_sm.state
         if state == PlaybackState.LOADING:
-            # Queue the advance, don't interrupt loading
             self._auto_advance_pending = True
             return
+        # Stop current playback cleanly before advancing
+        if self._playback_sm.is_active():
+            self.playback.stop()
+            self._playback_sm.transition(PlaybackState.STOPPED)
         self._advance_to_next(skip=True)
 
     @Slot()
     def previous_item(self) -> None:
         """
-        Previous behavior:
-          - If position > 3s: seek to start of current item
-          - If position <= 3s or no position info: go to previous item
+        Always go to the previous item in history.
+        If there is no previous item, restart the current one from the beginning.
         """
-        pos = self.playback.position
-        if pos > 3.0 and self._playback_sm.state == PlaybackState.PLAYING:
-            self.playback.seek(0.0)
-            logger.info("AppController: restarted current item")
-            return
         prev_idx = self.playlist.previous_index()
         if prev_idx >= 0:
             self.playback.stop()
+            if not self._playback_sm.transition(PlaybackState.STOPPED):
+                self._playback_sm.force(PlaybackState.STOPPED)
             self.playlist.set_current_index(prev_idx)
+            logger.info("AppController: going to previous item (index %d)", prev_idx)
         else:
-            # No previous: restart current
-            self.playback.seek(0.0)
+            # No previous in history: restart current
+            self.seek_to(0.0)
+            logger.info("AppController: no previous, restarted current")
 
     @Slot(int)
     def play_item_at(self, index: int) -> None:
@@ -220,7 +222,21 @@ class AppController(QObject):
         if item is None:
             self.error_message.emit("No media loaded — cannot start stream")
             return
-        self.stream.start_stream(item)
+        # Start from the current player position so stream is in sync
+        position = self.playback.position
+        self.stream.start_stream(item, start_position=position)
+
+    @Slot(float)
+    def seek_to(self, seconds: float) -> None:
+        """Seek player and restart stream at the new position if active."""
+        self.playback.seek(seconds)
+        if self.stream.is_streaming():
+            item = self.playlist.current_item
+            if item:
+                logger.info("AppController: seek → restarting stream at %.1fs", seconds)
+                self.stream.stop_stream()
+                from PySide6.QtCore import QTimer
+                QTimer.singleShot(400, lambda: self.stream.start_stream(item, start_position=seconds))
 
     @Slot()
     def stop_stream(self) -> None:
@@ -232,13 +248,20 @@ class AppController(QObject):
 
     @Slot(str)
     def _on_media_started(self, media_id: str) -> None:
+        # Ignore stale events when already idle (e.g. after loop wrap or stop)
+        if self._playback_sm.state == PlaybackState.IDLE:
+            return
         self._playback_sm.transition(PlaybackState.PLAYING)
         logger.info("AppController: media started [%s]", media_id[:8])
 
     @Slot(str)
     def _on_media_finished(self, media_id: str) -> None:
+        # Ignore stale events when idle or already advancing
+        if self._playback_sm.state in (PlaybackState.IDLE, PlaybackState.STOPPED):
+            return
         logger.info("AppController: media finished, auto-advancing")
-        self._playback_sm.transition(PlaybackState.ENDED)
+        if not self._playback_sm.transition(PlaybackState.ENDED):
+            return  # Forbidden transition = stale event, ignore
         self._advance_to_next(skip=False)
 
     @Slot(str, str)
@@ -285,29 +308,45 @@ class AppController(QObject):
     # ------------------------------------------------------------------
 
     def _load_and_play(self, item: MediaItem) -> None:
-        self._playback_sm.transition(PlaybackState.LOADING)
+        # Force state to LOADING regardless of current state
+        if not self._playback_sm.transition(PlaybackState.LOADING):
+            self._playback_sm.force(PlaybackState.LOADING)
         vol = self.settings.get("volume", 80)
         muted = self.settings.get("muted", False)
         self.playback.play(item.media_id, item.path, volume=vol, muted=muted)
         logger.info("AppController: loading '%s'", item.display_name)
 
-        # If streaming is active, restart stream for new item
+        # If streaming is active, restart stream for new item (position = 0 for new item)
         if self.stream.is_streaming():
             logger.info("AppController: restarting stream for new item")
             self.stream.stop_stream()
-            # Stream will be restarted once DISCONNECTED state is reached
-            # via a one-shot connection (simplified: restart after brief delay)
             from PySide6.QtCore import QTimer
-            QTimer.singleShot(500, lambda: self.stream.start_stream(item))
+            QTimer.singleShot(500, lambda: self.stream.start_stream(item, start_position=0.0))
 
     def _advance_to_next(self, skip: bool) -> None:
-        """Move to next item or go idle if playlist exhausted."""
+        """
+        Move to next item. Loops back to index 0 when the playlist is exhausted.
+        This ensures continuous playback and predictable next/previous navigation.
+        """
+        if self.playlist.is_empty():
+            self._go_idle()
+            return
         if self.playlist.has_next():
             self.playlist.advance()
         else:
-            logger.info("AppController: playlist exhausted, going idle")
-            self._playback_sm.transition(PlaybackState.IDLE)
-            self.current_item_changed.emit(None)
+            # End of playlist → loop to first item
+            logger.info("AppController: end of playlist, looping to start")
+            self.playback.stop()
+            if not self._playback_sm.transition(PlaybackState.STOPPED):
+                self._playback_sm.force(PlaybackState.STOPPED)
+            self.playlist.set_current_index(0)
+
+    def _go_idle(self) -> None:
+        """Stop playback and go to IDLE (empty playlist or explicit stop)."""
+        self.playback.stop()
+        if not self._playback_sm.transition(PlaybackState.IDLE):
+            self._playback_sm.force(PlaybackState.IDLE)
+        self.current_item_changed.emit(None)
 
     # ------------------------------------------------------------------
     # Lifecycle

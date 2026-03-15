@@ -186,7 +186,7 @@ class MainWindow(QMainWindow):
         self._transport.stop_clicked.connect(ctrl.stop)
         self._transport.next_clicked.connect(ctrl.next_item)
         self._transport.previous_clicked.connect(ctrl.previous_item)
-        self._transport.seek_requested.connect(ctrl.playback.seek)
+        self._transport.seek_requested.connect(ctrl.seek_to)
         self._transport.volume_changed.connect(self._on_volume_changed)
         self._transport.mute_toggled.connect(self._on_mute_toggled)
 
