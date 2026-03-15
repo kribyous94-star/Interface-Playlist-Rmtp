@@ -1,0 +1,12 @@
+# Playlist RTMP — Python dependencies
+# Tested on Python 3.11+, Ubuntu 22.04+
+
+# UI framework
+PySide6>=6.5.0
+
+# mpv Python bindings (libmpv must be installed via apt)
+# pip install python-mpv
+python-mpv>=1.0.0
+
+# Optional: YAML config support (not used in V1 but prepared)
+# PyYAML>=6.0
