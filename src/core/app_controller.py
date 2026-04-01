@@ -67,10 +67,6 @@ class AppController(QObject):
 
         self._playback_sm = PlaybackStateMachine(self)
         self._auto_advance_pending = False
-        # Set by explicit user actions (next/prev/play_item_at) to trigger a stream
-        # restart in _load_and_play.  Auto-advance (mpv loop) leaves this False so
-        # the stream continues uninterrupted.
-        self._stream_restart_on_load = False
 
         self._wire_signals()
 
@@ -133,45 +129,37 @@ class AppController(QObject):
 
     @Slot()
     def next_item(self) -> None:
-        """Skip to next playlist item (explicit user action → restarts stream)."""
+        """Skip to next playlist item (local preview only — stream is unaffected)."""
         state = self._playback_sm.state
         if state == PlaybackState.LOADING:
             self._auto_advance_pending = True
             return
-        # Stop current playback cleanly before advancing
         if self._playback_sm.is_active():
             self.playback.stop()
             self._playback_sm.transition(PlaybackState.STOPPED)
-        self._stream_restart_on_load = self.stream.is_streaming()
         self._advance_to_next(skip=True)
 
     @Slot()
     def previous_item(self) -> None:
-        """
-        Always go to the previous item in history (explicit user action → restarts stream).
-        If there is no previous item, restart the current one from the beginning.
-        """
+        """Go to previous item in history (local preview only — stream is unaffected)."""
         prev_idx = self.playlist.previous_index()
         if prev_idx >= 0:
             self.playback.stop()
             if not self._playback_sm.transition(PlaybackState.STOPPED):
                 self._playback_sm.force(PlaybackState.STOPPED)
-            self._stream_restart_on_load = self.stream.is_streaming()
             self.playlist.set_current_index(prev_idx)
             logger.info("AppController: going to previous item (index %d)", prev_idx)
         else:
-            # No previous in history: restart current
             self.seek_to(0.0)
             logger.info("AppController: no previous, restarted current")
 
     @Slot(int)
     def play_item_at(self, index: int) -> None:
-        """Directly play item at given playlist index (explicit user action → restarts stream)."""
+        """Directly play item at given playlist index (local preview only — stream is unaffected)."""
         if not (0 <= index < len(self.playlist)):
             return
         self.playback.stop()
         self._playback_sm.transition(PlaybackState.STOPPED)
-        self._stream_restart_on_load = self.stream.is_streaming()
         self.playlist.set_current_index(index)
 
     # ------------------------------------------------------------------
@@ -226,28 +214,52 @@ class AppController(QObject):
 
     @Slot()
     def start_stream(self) -> None:
-        item = self.playlist.current_item
-        if item is None:
+        items = self.playlist.items()
+        current_index = self.playlist.current_index
+        if not items or current_index < 0:
             self.error_message.emit("No media loaded — cannot start stream")
             return
         # Start from the current player position so stream is in sync
         position = self.playback.position
-        self.stream.start_stream(item, start_position=position)
+        self.stream.start_stream(items, current_index, start_position=position)
 
     @Slot(float)
     def seek_to(self, seconds: float) -> None:
-        """Seek player and restart stream from the new position."""
+        """Seek local preview only. Stream is unaffected — use sync_stream_to_current_position() to sync."""
         self.playback.seek(seconds)
-        if self.stream.is_streaming():
-            item = self.playlist.current_item
-            if item:
-                logger.info("AppController: seek → restarting stream at %.1fs", seconds)
-                self.stream.stop_stream()
-                QTimer.singleShot(400, lambda: self.stream.start_stream(item, start_position=seconds))
 
     @Slot()
     def stop_stream(self) -> None:
         self.stream.stop_stream()
+
+    @Slot()
+    def sync_stream_to_current_position(self) -> None:
+        """
+        'Stream from here' — restart the RTMP stream from the current preview position.
+
+        Decouples stream from local playback: the user can freely scrub/switch
+        items in the preview, then click this to commit that position to the stream.
+        The stream's mega-concat is rebuilt from that item/position onward.
+        """
+        items = self.playlist.items()
+        current_index = self.playlist.current_index
+        if not items or current_index < 0:
+            self.error_message.emit("No media loaded — cannot sync stream")
+            return
+        position = self.playback.position
+        logger.info(
+            "AppController: sync stream → item %d '%s' at %.1fs",
+            current_index, items[current_index].display_name, position,
+        )
+        if self.stream.is_streaming():
+            self.stream.stop_stream()
+            QTimer.singleShot(
+                400,
+                lambda i=items, idx=current_index, s=position:
+                    self.stream.start_stream(i, idx, start_position=s),
+            )
+        else:
+            self.stream.start_stream(items, current_index, start_position=position)
 
     # ------------------------------------------------------------------
     # Internal event handlers
@@ -295,11 +307,12 @@ class AppController(QObject):
     def _on_stream_finished(self) -> None:
         """FFmpeg exited naturally (content exhausted) — restart from beginning.
         With -stream_loop -1 this should only happen for audio-only files or on crash."""
-        item = self.playlist.current_item
-        if item is None:
+        items = self.playlist.items()
+        current_index = self.playlist.current_index
+        if not items or current_index < 0:
             return
         logger.info("AppController: stream ended naturally, restarting from 0")
-        self.stream.start_stream(item, start_position=0.0)
+        self.stream.start_stream(items, current_index, start_position=0.0)
 
     @Slot(object)
     def _on_probe_done(self, result: ProbeResult) -> None:
@@ -325,23 +338,13 @@ class AppController(QObject):
     # ------------------------------------------------------------------
 
     def _load_and_play(self, item: MediaItem) -> None:
-        # Force state to LOADING regardless of current state
+        """Load item in local preview. Stream is completely independent — not touched here."""
         if not self._playback_sm.transition(PlaybackState.LOADING):
             self._playback_sm.force(PlaybackState.LOADING)
         vol = self.settings.get("volume", 80)
         muted = self.settings.get("muted", False)
         self.playback.play(item.media_id, item.path, volume=vol, muted=muted)
         logger.info("AppController: loading '%s'", item.display_name)
-
-        # Only restart the stream for explicit user actions (next/prev/play_item_at).
-        # mpv auto-advance (playlist loop) does NOT restart the stream — FFmpeg runs
-        # independently with -stream_loop -1 so it never exits naturally.
-        should_restart = self._stream_restart_on_load
-        self._stream_restart_on_load = False
-        if should_restart:
-            logger.info("AppController: restarting stream for new item '%s'", item.display_name)
-            self.stream.stop_stream()
-            QTimer.singleShot(400, lambda: self.stream.start_stream(item, start_position=0.0))
 
     def _advance_to_next(self, skip: bool) -> None:
         """

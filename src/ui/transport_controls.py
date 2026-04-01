@@ -78,6 +78,7 @@ class TransportControlsWidget(QWidget):
     seek_requested = Signal(float)
     volume_changed = Signal(int)
     mute_toggled = Signal(bool)
+    stream_from_here_clicked = Signal()  # "Stream from here" — sync RTMP to current position
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -123,9 +124,32 @@ class TransportControlsWidget(QWidget):
         self._lbl_dur.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._lbl_dur.setStyleSheet("color: #AAAAAA; font-size: 11px;")
 
+        self._btn_stream_here = QPushButton("▲ Flux ici")
+        self._btn_stream_here.setToolTip(
+            "Redémarre le flux RTMP depuis cette position\n"
+            "(la lecture locale et le flux sont indépendants)"
+        )
+        self._btn_stream_here.setEnabled(False)
+        self._btn_stream_here.setFixedHeight(22)
+        self._btn_stream_here.setStyleSheet("""
+            QPushButton {
+                background-color: #0A1A2A;
+                color: #00C8FF;
+                border: 1px solid #00608A;
+                border-radius: 3px;
+                padding: 0px 8px;
+                font-size: 11px;
+            }
+            QPushButton:hover:enabled { background-color: #0D2A40; border-color: #00C8FF; }
+            QPushButton:pressed:enabled { background-color: #051018; }
+            QPushButton:disabled { color: #2A4A5A; border-color: #1A2A3A; }
+        """)
+
         seek_row.addWidget(self._lbl_pos)
         seek_row.addWidget(self._seek_slider)
         seek_row.addWidget(self._lbl_dur)
+        seek_row.addSpacing(6)
+        seek_row.addWidget(self._btn_stream_here)
         layout.addLayout(seek_row)
 
         # Buttons row
@@ -183,6 +207,7 @@ class TransportControlsWidget(QWidget):
         self._vol_slider.valueChanged.connect(self.volume_changed)
         self._seek_slider.sliderPressed.connect(self._on_seek_pressed)
         self._seek_slider.sliderReleased.connect(self._on_seek_released)
+        self._btn_stream_here.clicked.connect(self.stream_from_here_clicked)
 
     # ------------------------------------------------------------------
     # Public update API (called by MainWindow from AppController signals)
@@ -216,6 +241,10 @@ class TransportControlsWidget(QWidget):
     def update_duration(self, seconds: float) -> None:
         self._duration = seconds
         self._lbl_dur.setText(format_seconds(seconds))
+
+    def set_stream_active(self, active: bool) -> None:
+        """Enable/disable the 'Stream from here' button based on stream state."""
+        self._btn_stream_here.setEnabled(active)
 
     def set_volume(self, value: int) -> None:
         self._vol_slider.blockSignals(True)

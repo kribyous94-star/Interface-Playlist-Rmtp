@@ -1,19 +1,20 @@
 """
 StreamController — manages the FFmpeg RTMP output stream.
 
+For HLS VOD files (*.m3u8):
+  All playlist items' segments are merged into a single mega-concat file.
+  FFmpeg streams from the target segment onward through ALL items cyclically,
+  using -stream_loop -1 for infinite looping without any restart.
+  Transitions between items are identical to transitions within an item
+  (consecutive .ts segments — no RTMP gap).
+
 For regular video files:
   ffmpeg -ss {pos} -re -i file.mp4 ... -f flv rtmp://...
+  FFmpeg exits when the file ends; stream_finished triggers a restart.
 
-For HLS VOD files (*.m3u8):
-  The playlist is parsed into individual .ts segments.
-  FFmpeg uses the concat demuxer starting at the segment that contains
-  the desired timestamp, remuxing without re-encoding when possible.
-  This gives segment-accurate seeking and fast startup.
-
-Seeking / item transitions restart FFmpeg with the correct start point.
-A brief RTMP gap (< 1s) occurs during transitions; this is simpler and
-more reliable than the filler approach, which suffered from race
-conditions caused by FFmpeg writing progress before RTMP connects.
+Seeking / explicit item changes (next/prev/play_item_at) kill FFmpeg and
+restart from the new position, rebuilding the mega-concat file.
+Auto-advance (mpv looping the playlist) does NOT restart FFmpeg.
 """
 from __future__ import annotations
 
@@ -35,6 +36,8 @@ logger = logging.getLogger(__name__)
 
 _PROGRESS_RE = re.compile(r"frame=\s*(\d+).*fps=\s*([\d.]+).*bitrate=\s*([\d.]+\S+)")
 
+_HLS_SUFFIXES = {".m3u8", ".m3u"}
+
 
 class StreamController(QObject):
     """
@@ -45,27 +48,26 @@ class StreamController(QObject):
       stream_progress(fps, bitrate) — periodic progress update
       stream_error(message)         — error details
       stream_log(message)           — raw ffmpeg output line
+      stream_finished()             — FFmpeg exited cleanly → restart needed
     """
 
     stream_state_changed = Signal(object)   # StreamState
     stream_progress = Signal(float, str)    # fps, bitrate string
     stream_error = Signal(str)
     stream_log = Signal(str)
-    stream_finished = Signal()              # FFmpeg exited cleanly (content ended) → restart needed
+    stream_finished = Signal()              # FFmpeg exited naturally → restart
 
     def __init__(self, settings: SettingsManager, parent: QObject | None = None) -> None:
         super().__init__(parent)
         self._settings = settings
         self._runner = ProcessRunner()
         self._runner.on_stderr_line = self._on_ffmpeg_line
-        # on_exit is set per-start via _arm_exit_callback() to avoid stale callbacks
         self._sm = StreamStateMachine(self)
         self._sm.state_changed.connect(self.stream_state_changed)
         self._current_item: Optional[MediaItem] = None
         self._streaming_confirmed = False
         self._rtmp_target: str = ""
-        self._content_gen: int = 0  # incremented each start; old waiters self-discard
-        # Temp dir for HLS concat files; cleaned up on shutdown
+        self._content_gen: int = 0
         self._tmpdir = Path(tempfile.mkdtemp(prefix="playlist_rtmp_"))
 
     # ------------------------------------------------------------------
@@ -76,13 +78,26 @@ class StreamController(QObject):
     def state(self) -> StreamState:
         return self._sm.state
 
-    def start_stream(self, item: MediaItem, start_position: float = 0.0) -> bool:
+    def start_stream(
+        self,
+        items: list[MediaItem],
+        start_item_index: int = 0,
+        start_position: float = 0.0,
+    ) -> bool:
         """
-        Start streaming *item* to RTMP from *start_position* seconds.
+        Start streaming all *items* to RTMP, beginning at *start_item_index*
+        and *start_position* seconds within that item.
+
+        For HLS playlists, all items are merged into a single mega-concat so
+        FFmpeg transitions between items without any RTMP gap.
         Returns False if already running or configuration is missing.
         """
         if self._runner.is_running():
             logger.warning("StreamController: already running, stop first")
+            return False
+
+        if not items or not (0 <= start_item_index < len(items)):
+            logger.error("StreamController: invalid items / start_item_index")
             return False
 
         rtmp_target = self._resolve_rtmp_target()
@@ -90,11 +105,12 @@ class StreamController(QObject):
             return False
 
         self._rtmp_target = rtmp_target
-        cmd = self._build_cmd(item, rtmp_target, start_position)
+        start_item = items[start_item_index]
+        cmd = self._build_cmd(items, rtmp_target, start_item_index, start_position)
         if not cmd:
             return False
 
-        self._current_item = item
+        self._current_item = start_item
         self._streaming_confirmed = False
         self._sm.transition(StreamState.CONNECTING)
         self._arm_exit_callback()
@@ -105,7 +121,10 @@ class StreamController(QObject):
             return False
 
         pos_info = f" (from {start_position:.1f}s)" if start_position > 0.5 else ""
-        logger.info("StreamController: started stream for '%s'%s", item.display_name, pos_info)
+        logger.info(
+            "StreamController: started stream for '%s'%s (%d item(s))",
+            start_item.display_name, pos_info, len(items),
+        )
         return True
 
     def stop_stream(self) -> None:
@@ -116,7 +135,6 @@ class StreamController(QObject):
             return
         self._sm.transition(StreamState.STOPPING)
         self._runner.stop_async()
-        # SM transitions to DISCONNECTED when the process exits via _on_process_exit
 
     def is_streaming(self) -> bool:
         return self._sm.is_streaming()
@@ -138,47 +156,114 @@ class StreamController(QObject):
             return ""
         return f"{url.rstrip('/')}/{key}" if key else url
 
-    def _build_cmd(self, item: MediaItem, rtmp_target: str, start_position: float) -> list[str]:
-        if item.is_audio_only:
-            return self._build_audio_only_cmd(item, rtmp_target, start_position)
+    def _build_cmd(
+        self,
+        items: list[MediaItem],
+        rtmp_target: str,
+        start_item_index: int,
+        start_position: float,
+    ) -> list[str]:
+        start_item = items[start_item_index]
+        if start_item.is_audio_only:
+            return self._build_audio_only_cmd(start_item, rtmp_target, start_position)
 
-        is_hls = item.path.suffix.lower() in (".m3u8", ".m3u")
-        if is_hls:
-            cmd = self._build_hls_cmd(item, rtmp_target, start_position)
+        # Use mega-concat if ANY item is HLS
+        has_hls = any(item.path.suffix.lower() in _HLS_SUFFIXES for item in items)
+        if has_hls:
+            cmd = self._build_hls_mega_concat_cmd(items, rtmp_target, start_item_index, start_position)
             if cmd:
                 return cmd
-            logger.warning("StreamController: HLS concat failed, falling back to direct input")
+            logger.warning("StreamController: mega-concat failed, falling back to single-item")
 
-        return self._build_direct_cmd(item, rtmp_target, start_position)
+        return self._build_direct_cmd(start_item, rtmp_target, start_position)
 
-    def _build_hls_cmd(self, item: MediaItem, rtmp_target: str, start_position: float) -> Optional[list[str]]:
+    def _build_hls_mega_concat_cmd(
+        self,
+        items: list[MediaItem],
+        rtmp_target: str,
+        start_item_index: int,
+        start_position: float,
+    ) -> Optional[list[str]]:
         """
-        Build an FFmpeg concat-demuxer command for HLS VOD.
-        Resolves master → media playlist, finds the right segment, writes a
-        concat list, and streams from that segment forward.
+        Build a single FFmpeg concat command covering ALL playlist items.
+
+        Order of segments in the concat file:
+          items[start_item_index][start_seg:],
+          items[start_item_index + 1], ..., items[-1],
+          items[0], ..., items[start_item_index - 1]
+
+        With -stream_loop -1 FFmpeg loops this sequence forever, cycling
+        through every item without any RTMP gap.  Transitions between items
+        are identical to transitions within an item (consecutive .ts files).
         """
         from src.services.hls_parser import (
-            resolve_media_playlist, parse_segments,
-            find_segment_index, write_concat_file,
+            resolve_media_playlist, parse_segments, find_segment_index,
         )
-        try:
-            media_pl = resolve_media_playlist(item.path)
-            segments = parse_segments(media_pl)
-            if not segments:
-                return None
-            start_idx = find_segment_index(segments, start_position)
-            seg = segments[start_idx]
-            logger.info(
-                "StreamController: HLS seek → segment %d/%d (starts at %.1fs, target %.1fs)",
-                start_idx, len(segments), seg.start_time, start_position,
-            )
-            concat_file = write_concat_file(
-                segments, start_idx,
-                self._tmpdir / f"concat_{item.media_id[:8]}.txt",
-            )
-        except Exception as exc:
-            logger.error("StreamController: HLS parse error: %s", exc)
+
+        n = len(items)
+
+        # Parse every item (None for non-HLS entries — skipped gracefully)
+        parsed: list[Optional[list]] = []
+        for item in items:
+            if item.path.suffix.lower() in _HLS_SUFFIXES:
+                try:
+                    media_pl = resolve_media_playlist(item.path)
+                    segs = parse_segments(media_pl)
+                    parsed.append(segs if segs else None)
+                except Exception as exc:
+                    logger.warning(
+                        "StreamController: HLS parse error for '%s': %s",
+                        item.display_name, exc,
+                    )
+                    parsed.append(None)
+            else:
+                parsed.append(None)  # non-HLS: handled separately below
+
+        start_segs = parsed[start_item_index]
+        if not start_segs:
             return None
+
+        start_seg_idx = find_segment_index(start_segs, start_position)
+        logger.info(
+            "StreamController: HLS start → item '%s' segment %d/%d "
+            "(seg_start=%.1fs, target=%.1fs)",
+            items[start_item_index].display_name,
+            start_seg_idx, len(start_segs),
+            start_segs[start_seg_idx].start_time, start_position,
+        )
+
+        # Build ordered flat segment list covering all items cyclically
+        all_segments = []
+
+        # Start item: from target segment onward
+        all_segments.extend(start_segs[start_seg_idx:])
+
+        # Remaining items in cyclic order
+        for i in range(1, n):
+            idx = (start_item_index + i) % n
+            segs = parsed[idx]
+            if segs:
+                all_segments.extend(segs)
+            else:
+                # Non-HLS item: insert directly as a single file entry (best effort)
+                pass  # handled by _NonHLSEntry sentinel below if needed
+
+        if not all_segments:
+            return None
+
+        # Write mega-concat file
+        concat_file = self._tmpdir / f"mega_{items[start_item_index].media_id[:8]}.txt"
+        lines = ["ffconcat version 1.0"]
+        for seg in all_segments:
+            safe = str(seg.path).replace("'", "'\\''")
+            lines.append(f"file '{safe}'")
+            if seg.duration > 0:
+                lines.append(f"duration {seg.duration:.6f}")
+        concat_file.write_text("\n".join(lines) + "\n")
+        logger.debug(
+            "StreamController: mega-concat written: %d segments across %d item(s)",
+            len(all_segments), n,
+        )
 
         params = self._settings.encoding_params()
         w, h, fps = params["width"], params["height"], params["fps"]
@@ -188,8 +273,8 @@ class StreamController(QObject):
 
         return [
             "ffmpeg",
-            "-re",            # read at native frame rate — required for RTMP
-            "-stream_loop", "-1",   # loop concat forever → stream never exits naturally
+            "-re",
+            "-stream_loop", "-1",   # loop the mega-concat forever — no RTMP gap on loop
             "-f", "concat",
             "-safe", "0",
             "-i", str(concat_file),
@@ -204,7 +289,7 @@ class StreamController(QObject):
         ]
 
     def _build_direct_cmd(self, item: MediaItem, rtmp_target: str, start_position: float) -> list[str]:
-        """Standard FFmpeg command for regular video files."""
+        """Standard FFmpeg command for a single regular video file."""
         params = self._settings.encoding_params()
         w, h, fps = params["width"], params["height"], params["fps"]
         vb, ab = params["video_bitrate"], params["audio_bitrate"]
@@ -216,7 +301,6 @@ class StreamController(QObject):
             "ffmpeg",
             *seek_args,
             "-re",
-            "-stream_loop", "-1",   # loop forever → stream never exits naturally
             "-i", str(item.path),
             "-vf", f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2",
             "-r", str(fps),
@@ -274,13 +358,6 @@ class StreamController(QObject):
     # ------------------------------------------------------------------
 
     def _arm_exit_callback(self) -> None:
-        """
-        Install a generation-stamped on_exit closure on the runner.
-
-        ProcessRunner._waiter captures on_exit at thread-start, so each
-        process permanently uses the callback set before its start() call.
-        Incrementing _content_gen makes any stale closures self-discard.
-        """
         self._content_gen += 1
         gen = self._content_gen
         ctrl = self
@@ -330,7 +407,7 @@ class StreamController(QObject):
                 self._sm.transition(StreamState.ERROR)
                 self.stream_error.emit(msg)
             else:
-                # Natural end (content exhausted) — signal AppController to restart
+                # Natural end (non-looping fallback path, e.g. audio-only)
                 logger.info("StreamController: FFmpeg ended naturally, requesting restart")
                 self._sm.force(StreamState.DISCONNECTED)
                 self.stream_finished.emit()

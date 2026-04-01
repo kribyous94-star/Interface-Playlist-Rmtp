@@ -189,6 +189,7 @@ class MainWindow(QMainWindow):
         self._transport.seek_requested.connect(ctrl.seek_to)
         self._transport.volume_changed.connect(self._on_volume_changed)
         self._transport.mute_toggled.connect(self._on_mute_toggled)
+        self._transport.stream_from_here_clicked.connect(ctrl.sync_stream_to_current_position)
 
         # Stream settings → controller
         self._stream_settings.start_stream_clicked.connect(ctrl.start_stream)
@@ -238,6 +239,10 @@ class MainWindow(QMainWindow):
         text, color = stream_labels.get(state, ("Stream: ?", "#888888"))
         self._lbl_stream_state.setText(text)
         self._lbl_stream_state.setStyleSheet(f"color: {color};")
+        # "Stream from here" is usable whenever a stream is active (connecting or live)
+        self._transport.set_stream_active(
+            state in (StreamState.CONNECTING, StreamState.STREAMING)
+        )
 
     @Slot(object)
     def _on_current_item(self, item: Optional[MediaItem]) -> None:
