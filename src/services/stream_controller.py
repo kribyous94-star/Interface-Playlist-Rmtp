@@ -136,12 +136,15 @@ class StreamController(QObject):
         if item.is_audio_only:
             return self._build_audio_only_cmd(path, rtmp_target, w, h, fps, vb, ab, ac, preset, start_position)
 
+        is_hls = item.path.suffix.lower() in (".m3u8", ".m3u")
         # -ss before -i: fast input seek (keyframe-accurate, ~0.5s drift max)
-        seek_args = ["-ss", f"{start_position:.3f}"] if start_position > 0.5 else []
+        seek_args = ["-ss", f"{start_position:.3f}"] if (start_position > 0.5 and not is_hls) else []
+        hls_args = ["-allowed_extensions", "ALL"] if is_hls else []
 
         cmd = [
             "ffmpeg",
             *seek_args,
+            *hls_args,
             "-re",                          # Read at native frame rate
             "-i", path,
             # Video

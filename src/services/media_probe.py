@@ -18,7 +18,7 @@ from src.models.media_item import MediaType
 
 logger = logging.getLogger(__name__)
 
-FFPROBE_TIMEOUT = 10  # seconds
+FFPROBE_TIMEOUT = 20  # seconds (HLS playlists need more time to parse segments)
 
 
 class ProbeResult:
@@ -59,14 +59,18 @@ class _ProbeTask(QRunnable):
 
 
 def _run_ffprobe(media_id: str, path: Path) -> ProbeResult:
+    is_hls = path.suffix.lower() in (".m3u8", ".m3u")
     cmd = [
         "ffprobe",
         "-v", "quiet",
         "-print_format", "json",
         "-show_streams",
         "-show_format",
-        str(path),
     ]
+    if is_hls:
+        # Allow reading local .ts segment files referenced by the playlist
+        cmd += ["-allowed_extensions", "ALL"]
+    cmd.append(str(path))
     try:
         proc = subprocess.run(
             cmd,

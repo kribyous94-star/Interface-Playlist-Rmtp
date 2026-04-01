@@ -7,6 +7,7 @@ from pathlib import Path
 SUPPORTED_EXTENSIONS = {
     ".mp4", ".mkv", ".avi", ".mov", ".webm", ".flv", ".wmv",   # video
     ".mp3", ".flac", ".wav", ".ogg", ".aac", ".m4a", ".opus",   # audio
+    ".m3u8", ".m3u",                                             # HLS playlists
 }
 
 

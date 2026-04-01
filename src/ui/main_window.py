@@ -258,7 +258,10 @@ class MainWindow(QMainWindow):
         paths, _ = QFileDialog.getOpenFileNames(
             self, "Add Media Files", last_dir,
             "Media Files (*.mp4 *.mkv *.avi *.mov *.webm *.flv *.wmv "
-            "*.mp3 *.flac *.wav *.ogg *.aac *.m4a *.opus);;All Files (*)"
+            "*.mp3 *.flac *.wav *.ogg *.aac *.m4a *.opus "
+            "*.m3u8 *.m3u);;"
+            "HLS Playlists (*.m3u8 *.m3u);;"
+            "All Files (*)"
         )
         if paths:
             file_paths = [Path(p) for p in paths]

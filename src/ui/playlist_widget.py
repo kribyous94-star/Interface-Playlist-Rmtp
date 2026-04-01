@@ -82,14 +82,20 @@ class _PlaylistDelegate(QStyledItemDelegate):
             painter.drawText(name_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
                              item.display_name)
 
-            # Duration (right-aligned)
-            dur_rect = rect.adjusted(rect.width() - 65, 0, -5, 0)
-            painter.setPen(QColor("#666666"))
+            # HLS badge or duration (right-aligned)
+            is_hls = item.path.suffix.lower() in (".m3u8", ".m3u")
             small = QFont()
             small.setPointSize(8)
             painter.setFont(small)
-            painter.drawText(dur_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
-                             item.duration_str)
+            if is_hls:
+                dur_rect = rect.adjusted(rect.width() - 65, 0, -5, 0)
+                painter.setPen(QColor("#00AAFF"))
+                painter.drawText(dur_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight, "HLS")
+            else:
+                dur_rect = rect.adjusted(rect.width() - 65, 0, -5, 0)
+                painter.setPen(QColor("#666666"))
+                painter.drawText(dur_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignRight,
+                                 item.duration_str)
         painter.restore()
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex):
