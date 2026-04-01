@@ -54,7 +54,7 @@ PLAYBACK_TRANSITIONS: dict[PlaybackState, set[PlaybackState]] = {
 
 STREAM_TRANSITIONS: dict[StreamState, set[StreamState]] = {
     StreamState.DISCONNECTED: {StreamState.CONNECTING},
-    StreamState.CONNECTING:   {StreamState.STREAMING, StreamState.ERROR, StreamState.DISCONNECTED},
+    StreamState.CONNECTING:   {StreamState.STREAMING, StreamState.ERROR, StreamState.DISCONNECTED, StreamState.STOPPING},
     StreamState.STREAMING:    {StreamState.STOPPING, StreamState.ERROR},
     StreamState.STOPPING:     {StreamState.DISCONNECTED, StreamState.ERROR},
     StreamState.ERROR:        {StreamState.DISCONNECTED, StreamState.CONNECTING},
@@ -132,7 +132,7 @@ class StreamStateMachine(QObject):
         return True
 
     def is_streaming(self) -> bool:
-        return self._state == StreamState.STREAMING
+        return self._state in (StreamState.STREAMING, StreamState.CONNECTING)
 
     def force(self, state: StreamState) -> None:
         logger.warning("Forcing stream state to %s", state.name)

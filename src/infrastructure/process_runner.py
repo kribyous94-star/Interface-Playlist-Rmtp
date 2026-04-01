@@ -91,13 +91,12 @@ class ProcessRunner:
         return True
 
     def stop(self) -> None:
-        """Gracefully stop the process (SIGTERM → SIGKILL)."""
+        """Gracefully stop the process (SIGTERM → SIGKILL). Blocks until exit."""
         with self._lock:
             proc = self._process
         if proc is None or proc.poll() is not None:
             return
         try:
-            # Send SIGTERM to entire process group
             pgid = os.getpgid(proc.pid)
             os.killpg(pgid, signal.SIGTERM)
             logger.debug("ProcessRunner: SIGTERM sent to pgid %d", pgid)
@@ -107,7 +106,6 @@ class ProcessRunner:
             logger.warning("ProcessRunner: error on SIGTERM: %s", exc)
             return
 
-        # Wait for graceful exit
         try:
             proc.wait(timeout=TERMINATE_TIMEOUT)
             logger.debug("ProcessRunner: process exited cleanly")
@@ -119,6 +117,21 @@ class ProcessRunner:
                 proc.wait(timeout=KILL_TIMEOUT)
             except Exception as exc:
                 logger.error("ProcessRunner: SIGKILL failed: %s", exc)
+
+    def stop_async(self) -> None:
+        """Send SIGTERM without waiting. Process cleans up via _waiter thread."""
+        with self._lock:
+            proc = self._process
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+            logger.debug("ProcessRunner: SIGTERM (async) sent to pgid %d", pgid)
+        except ProcessLookupError:
+            pass
+        except Exception as exc:
+            logger.warning("ProcessRunner: stop_async error: %s", exc)
 
     def is_running(self) -> bool:
         with self._lock:
@@ -151,16 +164,21 @@ class ProcessRunner:
                 pass
 
     def _waiter(self) -> None:
-        """Wait for process exit and invoke on_exit callback."""
+        """Wait for process exit and invoke on_exit callback.
+
+        on_exit is captured at thread-start time so that updating the attribute
+        for a subsequent process does not affect this waiter's callback.
+        """
         proc = self._process
+        on_exit = self.on_exit   # snapshot — immune to later reassignment
         if proc is None:
             return
         try:
             code = proc.wait()
             logger.debug("ProcessRunner: process exited with code %d", code)
-            if self.on_exit:
+            if on_exit:
                 try:
-                    self.on_exit(code)
+                    on_exit(code)
                 except Exception as exc:
                     logger.debug("ProcessRunner: on_exit callback error: %s", exc)
         except Exception as exc:

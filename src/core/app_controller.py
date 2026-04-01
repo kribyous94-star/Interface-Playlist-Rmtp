@@ -13,7 +13,7 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 
 from src.core.state_machine import (
     PlaybackState,
@@ -67,6 +67,10 @@ class AppController(QObject):
 
         self._playback_sm = PlaybackStateMachine(self)
         self._auto_advance_pending = False
+        # Set by explicit user actions (next/prev/play_item_at) to trigger a stream
+        # restart in _load_and_play.  Auto-advance (mpv loop) leaves this False so
+        # the stream continues uninterrupted.
+        self._stream_restart_on_load = False
 
         self._wire_signals()
 
@@ -85,6 +89,7 @@ class AppController(QObject):
         # Stream events
         self.stream.stream_state_changed.connect(self._on_stream_state_changed)
         self.stream.stream_error.connect(self._on_stream_error)
+        self.stream.stream_finished.connect(self._on_stream_finished)
         self.stream.stream_progress.connect(self.stream_progress)
         self.stream.stream_log.connect(self.stream_log)
 
@@ -128,7 +133,7 @@ class AppController(QObject):
 
     @Slot()
     def next_item(self) -> None:
-        """Skip to next playlist item."""
+        """Skip to next playlist item (explicit user action → restarts stream)."""
         state = self._playback_sm.state
         if state == PlaybackState.LOADING:
             self._auto_advance_pending = True
@@ -137,12 +142,13 @@ class AppController(QObject):
         if self._playback_sm.is_active():
             self.playback.stop()
             self._playback_sm.transition(PlaybackState.STOPPED)
+        self._stream_restart_on_load = self.stream.is_streaming()
         self._advance_to_next(skip=True)
 
     @Slot()
     def previous_item(self) -> None:
         """
-        Always go to the previous item in history.
+        Always go to the previous item in history (explicit user action → restarts stream).
         If there is no previous item, restart the current one from the beginning.
         """
         prev_idx = self.playlist.previous_index()
@@ -150,6 +156,7 @@ class AppController(QObject):
             self.playback.stop()
             if not self._playback_sm.transition(PlaybackState.STOPPED):
                 self._playback_sm.force(PlaybackState.STOPPED)
+            self._stream_restart_on_load = self.stream.is_streaming()
             self.playlist.set_current_index(prev_idx)
             logger.info("AppController: going to previous item (index %d)", prev_idx)
         else:
@@ -159,11 +166,12 @@ class AppController(QObject):
 
     @Slot(int)
     def play_item_at(self, index: int) -> None:
-        """Directly play item at given playlist index."""
+        """Directly play item at given playlist index (explicit user action → restarts stream)."""
         if not (0 <= index < len(self.playlist)):
             return
         self.playback.stop()
         self._playback_sm.transition(PlaybackState.STOPPED)
+        self._stream_restart_on_load = self.stream.is_streaming()
         self.playlist.set_current_index(index)
 
     # ------------------------------------------------------------------
@@ -228,14 +236,13 @@ class AppController(QObject):
 
     @Slot(float)
     def seek_to(self, seconds: float) -> None:
-        """Seek player and restart stream at the new position if active."""
+        """Seek player and restart stream from the new position."""
         self.playback.seek(seconds)
         if self.stream.is_streaming():
             item = self.playlist.current_item
             if item:
                 logger.info("AppController: seek → restarting stream at %.1fs", seconds)
                 self.stream.stop_stream()
-                from PySide6.QtCore import QTimer
                 QTimer.singleShot(400, lambda: self.stream.start_stream(item, start_position=seconds))
 
     @Slot()
@@ -284,6 +291,16 @@ class AppController(QObject):
     def _on_stream_error(self, message: str) -> None:
         self.error_message.emit(f"Stream error: {message}")
 
+    @Slot()
+    def _on_stream_finished(self) -> None:
+        """FFmpeg exited naturally (content exhausted) — restart from beginning.
+        With -stream_loop -1 this should only happen for audio-only files or on crash."""
+        item = self.playlist.current_item
+        if item is None:
+            return
+        logger.info("AppController: stream ended naturally, restarting from 0")
+        self.stream.start_stream(item, start_position=0.0)
+
     @Slot(object)
     def _on_probe_done(self, result: ProbeResult) -> None:
         if result.error:
@@ -316,12 +333,15 @@ class AppController(QObject):
         self.playback.play(item.media_id, item.path, volume=vol, muted=muted)
         logger.info("AppController: loading '%s'", item.display_name)
 
-        # If streaming is active, restart stream for new item (position = 0 for new item)
-        if self.stream.is_streaming():
-            logger.info("AppController: restarting stream for new item")
+        # Only restart the stream for explicit user actions (next/prev/play_item_at).
+        # mpv auto-advance (playlist loop) does NOT restart the stream — FFmpeg runs
+        # independently with -stream_loop -1 so it never exits naturally.
+        should_restart = self._stream_restart_on_load
+        self._stream_restart_on_load = False
+        if should_restart:
+            logger.info("AppController: restarting stream for new item '%s'", item.display_name)
             self.stream.stop_stream()
-            from PySide6.QtCore import QTimer
-            QTimer.singleShot(500, lambda: self.stream.start_stream(item, start_position=0.0))
+            QTimer.singleShot(400, lambda: self.stream.start_stream(item, start_position=0.0))
 
     def _advance_to_next(self, skip: bool) -> None:
         """
@@ -357,5 +377,6 @@ class AppController(QObject):
         logger.info("AppController: shutting down")
         self.playback.stop()
         self.stream.stop_stream()
+        self.stream.shutdown()
         self.settings.save()
         self.playback.shutdown()
